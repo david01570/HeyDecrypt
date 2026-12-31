@@ -16,6 +16,24 @@ final class StoreBridge: @unchecked Sendable {
     /// Support (Library is writable and not exposed in the Files app).
     static let engineHomeURL: URL = {
         let manager = FileManager.default
+        // 1. Preferred: a real App Group container. A signed App Group survives
+        // re-signing/reinstalls (its container is shared by Apple), so the
+        // login session survives sideload updates. containerURL() returns nil
+        // unless the entitlements actually grant the group.
+        let preferredGroups = preferredAppGroupIdentifiers()
+        for group in preferredGroups {
+            if let url = manager.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                let home = url.appendingPathComponent("HeyDecryptEngine", isDirectory: true)
+                try? manager.createDirectory(at: home, withIntermediateDirectories: true)
+                // Only adopt a group container that is actually writable.
+                if isWritableDirectory(home) {
+                    return home
+                }
+            }
+        }
+        // 2. Fallback: Library/Application Support inside this app's own
+        // container. This survives relaunching (killed app, cold start) but
+        // NOT a reinstall/re-sign with a new container — use (1) for that.
         let base = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
                 .appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -24,7 +42,107 @@ final class StoreBridge: @unchecked Sendable {
         return home
     }()
 
+    /// Migration flag that remembers "this home was the best available when it
+    /// was created" — set so we only auto-migrate a fallback home into a newly
+    /// granted App Group container, never the reverse.
+    private static let homeMigratedKey = "heydecrypt.engineHome.migratedToAppGroup.v1"
+
+    private static func preferredAppGroupIdentifiers() -> [String] {
+        var result: [String] = []
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "HEYDecryptAppGroup") as? String,
+           !configured.isEmpty {
+            result.append(configured)
+        }
+        if let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+           let data = try? Data(contentsOf: url),
+           let plistData = embeddedPlist(in: data),
+           let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+           let entitlements = plist["Entitlements"] as? [String: Any],
+           let groups = entitlements["com.apple.security.application-groups"] as? [String] {
+            result.append(contentsOf: groups)
+        }
+        result.append("group.com.dan1165.heydecrypt")
+        var seen = Set<String>()
+        return result.filter { seen.insert($0).inserted }
+    }
+
+    private static func embeddedPlist(in data: Data) -> Data? {
+        guard let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), options: [], in: start.lowerBound..<data.endIndex) else {
+            return nil
+        }
+        return data.subdata(in: start.lowerBound..<end.upperBound)
+    }
+
+    private static func isWritableDirectory(_ directory: URL) -> Bool {
+        let probe = directory.appendingPathComponent(".heyd-engine-probe-\(UUID().uuidString)")
+        do {
+            try Data("ok".utf8).write(to: probe, options: .atomic)
+            try? FileManager.default.removeItem(at: probe)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// One-time, best-effort move of the `.ipatool` session from the fallback
+    /// (own-container) home into a granted App Group container, so a user who
+    /// later re-signs with an App Group does not lose the login they already
+    /// made. Copies first, verifies by byte count, then removes the source.
+    /// Called from init() before any engine command runs.
+    static func migrateSessionIfNeeded() {
+        let manager = FileManager.default
+        let target = engineHomeURL
+        guard isAppGroupHome(target) else { return }
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: homeMigratedKey) { return }
+        let targetState = target.appendingPathComponent(".ipatool", isDirectory: true)
+        if manager.fileExists(atPath: targetState.path) { return }
+
+        // Recompute the fallback (own-container) home exactly as engineHomeURL
+        // did, and look for a session there.
+        let base = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+        let fallbackHome = base.appendingPathComponent("HeyDecryptEngine", isDirectory: true)
+        guard fallbackHome.path != target.path else { return }
+        let sourceState = fallbackHome.appendingPathComponent(".ipatool", isDirectory: true)
+        guard manager.fileExists(atPath: sourceState.path) else { return }
+
+        do {
+            try manager.createDirectory(at: targetState, withIntermediateDirectories: true)
+            let items = try manager.contentsOfDirectory(atPath: sourceState.path)
+            for item in items {
+                let from = sourceState.appendingPathComponent(item)
+                let to = targetState.appendingPathComponent(item)
+                if manager.fileExists(atPath: to.path) { continue }
+                try manager.copyItem(at: from, to: to)
+                guard let copied = try? manager.attributesOfItem(atPath: to.path),
+                      let original = try? manager.attributesOfItem(atPath: from.path),
+                      (copied[.size] as? NSNumber)?.int64Value == (original[.size] as? NSNumber)?.int64Value
+                else {
+                    try? manager.removeItem(at: to)
+                    throw NSError(domain: "HeyDecrypt.SessionMigration", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Session copy verification failed for \(item)"])
+                }
+            }
+            for item in items {
+                try? manager.removeItem(at: sourceState.appendingPathComponent(item))
+            }
+            defaults.set(true, forKey: homeMigratedKey)
+        } catch {
+            // Best effort only — the fallback session remains untouched and the
+            // next launch can retry. The Go engine surfaces the real error.
+        }
+    }
+
+    private static func isAppGroupHome(_ home: URL) -> Bool {
+        let path = home.path
+        return path.contains("/Containers/Shared/AppGroup/")
+    }
+
     private init() {
+        Self.migrateSessionIfNeeded()
         let home = Self.engineHomeURL
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         setenv("HOME", home.path, 1)

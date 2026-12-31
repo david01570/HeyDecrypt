@@ -78,6 +78,18 @@ final class AppModel: ObservableObject {
 
     init() {
         library = LibraryStore.scan()
+        // Restore the non-secret identity from the previous run so the UI
+        // shows the account immediately. The real session is verified by
+        // refreshAccount() -> auth info against the encrypted file keyring;
+        // until then this is display-only state, never a security grant.
+        let defaults = UserDefaults.standard
+        if let email = defaults.string(forKey: "heydecrypt.account.email"), !email.isEmpty {
+            account = StoreAccount(
+                signedIn: true,
+                email: email,
+                name: defaults.string(forKey: "heydecrypt.account.name")?.nonEmpty
+            )
+        }
     }
 
     // MARK: - Lifecycle
@@ -121,11 +133,29 @@ final class AppModel: ObservableObject {
                 clearOwnedApps()
             }
             account = refreshed
+            // Persist *only* the non-secret identity so the UI can restore the
+            // account name/email immediately on cold start, before the engine
+            // answers. The actual session (token + cookies) stays in the
+            // encrypted file keyring in $HOME/.ipatool — never in UserDefaults.
+            if refreshed.signedIn {
+                let defaults = UserDefaults.standard
+                defaults.set(refreshed.email ?? "", forKey: "heydecrypt.account.email")
+                defaults.set(refreshed.name ?? "", forKey: "heydecrypt.account.name")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "heydecrypt.account.email")
+                UserDefaults.standard.removeObject(forKey: "heydecrypt.account.name")
+            }
         } catch {
             appendDiagnostic("Account check failed: \(error.heyDisplayMessage)")
-            if account.signedIn {
+            // Do NOT sign the user out on a transient engine failure: the
+            // session file may simply not have answered yet (cold RAM, first
+            // run download...). Keep the last known account and let the next
+            // refresh converge; reset only on an explicit "not_signed_in".
+            if let api = error as? APIErrorEnvelope, api.code == "not_signed_in" {
                 account = .signedOut
                 clearOwnedApps()
+                UserDefaults.standard.removeObject(forKey: "heydecrypt.account.email")
+                UserDefaults.standard.removeObject(forKey: "heydecrypt.account.name")
             }
         }
     }
@@ -136,6 +166,10 @@ final class AppModel: ObservableObject {
             if result.isAuthenticated, let account = result.account {
                 clearOwnedApps()
                 self.account = account
+                // Persist the non-secret identity alongside the engine session
+                // so a cold start restores the account immediately.
+                UserDefaults.standard.set(account.email ?? "", forKey: "heydecrypt.account.email")
+                UserDefaults.standard.set(account.name ?? "", forKey: "heydecrypt.account.name")
                 appendDiagnostic("Signed in as \(account.email ?? "Apple ID")")
             } else if result.requiresTwoFactor {
                 appendDiagnostic("Apple ID sign-in requires a 2FA code")
@@ -154,6 +188,8 @@ final class AppModel: ObservableObject {
         do {
             try await bridge.logout()
             account = .signedOut
+            UserDefaults.standard.removeObject(forKey: "heydecrypt.account.email")
+            UserDefaults.standard.removeObject(forKey: "heydecrypt.account.name")
             clearOwnedApps()
             clearSearch()
             appendDiagnostic("Signed out of the local App Store engine")
@@ -588,6 +624,8 @@ final class AppModel: ObservableObject {
             withIntermediateDirectories: true
         )
         account = .signedOut
+        UserDefaults.standard.removeObject(forKey: "heydecrypt.account.email")
+        UserDefaults.standard.removeObject(forKey: "heydecrypt.account.name")
         clearOwnedApps()
         clearSearch()
         appendDiagnostic("Cleared local App Store engine state at \(engineHome.path)/.ipatool. Sign in again.")

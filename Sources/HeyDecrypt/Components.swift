@@ -31,3 +31,9 @@ struct EmptyStateView: View {
         .padding(.horizontal, 12)
     }
 }
+
+extension String {
+    /// Non-nil only when the string is non-empty; handy for optional display
+    /// values restored from UserDefaults.
+    var nonEmpty: String? { isEmpty ? nil : self }
+}

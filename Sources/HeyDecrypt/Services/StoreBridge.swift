@@ -228,7 +228,7 @@ final class StoreBridge: @unchecked Sendable {
     /// Kept for diagnostics: it carries HOME / stateDirectory /
     /// keychainPassphraseSet (booleans only, never the value) so a
     /// persistence bug can be diagnosed from a screenshot.
-    static func diagnosticSummary(of logs: [EngineLog]) -> String {
+    private static func diagnosticSummary(of logs: [EngineLog]) -> String {
         var parts: [String] = []
         for entry in logs {
             let msg = entry.message ?? entry.error ?? ""

@@ -1,0 +1,74 @@
+name: Rebuild engine + IPA
+
+# The Go engine (Vendor/libheydecrypt_engine.a) is checked in.
+# Swift-only changes reuse it; changes to scripts/patches/ipatool-heydecrypt.patch
+# or other engine inputs need this workflow, which rebuilds the a and builds the IPA.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/patches/**"
+      - "scripts/build-ios-engine.sh"
+      - "Vendor/libheydecrypt_engine.a"
+      - "Vendor/libunicorn.a"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rebuild-engine-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    name: Rebuild engine libs + IPA
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install xtool
+        run: brew install xtool-org/tap/xtool
+
+      - name: Install Go + build tools + Ninja
+        run: |
+          brew install go cmake ninja llvm
+          go version
+          cmake --version | head -1
+          llvm-ar --version | head -1
+
+      - name: Rebuild engine libraries
+        run: ./scripts/build-ios-engine.sh
+
+      - name: Build unsigned IPA
+        run: ./scripts/build_ipa.sh
+
+      - name: Verify IPA structure
+        run: python3 scripts/verify_ipa.py
+
+      - name: Commit rebuilt Vendor libraries (if changed)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Vendor/libheydecrypt_engine.a Vendor/libunicorn.a Sources/CEngine/include/heydecrypt_engine.h 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "No engine library changes to commit."
+          else
+            git commit -m "Rebuild engine libs (rebuild-engine workflow)"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: HeyDecrypt-unsigned-ipa
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14

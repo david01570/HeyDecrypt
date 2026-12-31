@@ -147,6 +147,9 @@ final class AppModel: ObservableObject {
             }
         } catch {
             appendDiagnostic("Account check failed: \(error.heyDisplayMessage)")
+            if let api = error as? APIErrorEnvelope, let raw = api.raw {
+                appendDiagnostic("Engine detail: \(raw)")
+            }
             // Do NOT sign the user out on a transient engine failure: the
             // session file may simply not have answered yet (cold RAM, first
             // run download...). Keep the last known account and let the next

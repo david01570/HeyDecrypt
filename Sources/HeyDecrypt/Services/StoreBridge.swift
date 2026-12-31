@@ -224,6 +224,19 @@ final class StoreBridge: @unchecked Sendable {
         return nil
     }
 
+    /// Non-secret, single-line summary of everything the engine logged.
+    /// Kept for diagnostics: it carries HOME / stateDirectory /
+    /// keychainPassphraseSet (booleans only, never the value) so a
+    /// persistence bug can be diagnosed from a screenshot.
+    static func diagnosticSummary(of logs: [EngineLog]) -> String {
+        var parts: [String] = []
+        for entry in logs {
+            let msg = entry.message ?? entry.error ?? ""
+            if !msg.isEmpty { parts.append(msg) }
+        }
+        return parts.joined(separator: " | ")
+    }
+
     private func summarize(_ logs: [EngineLog], output: String, code: Int32) -> String {
         var parts: [String] = []
         for entry in logs {
@@ -291,7 +304,9 @@ final class StoreBridge: @unchecked Sendable {
 
     private func failure(logs: [EngineLog], result: RawResult) -> APIErrorEnvelope {
         let summary = summarize(logs, output: result.output, code: result.code)
-        return classify(summary, raw: summary)
+        let diag = Self.diagnosticSummary(of: logs)
+        let raw = diag.isEmpty ? summary : "\(summary) || engine: \(String(diag.prefix(1200)))"
+        return classify(summary, raw: raw)
     }
 
     // MARK: - High-level store operations
